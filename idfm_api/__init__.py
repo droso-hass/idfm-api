@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import sys
 from typing import List, Optional
 
 import aiohttp
@@ -49,33 +50,73 @@ class IDFMApi:
                 )
                 if response.status != 200:
                     try:
-                        err = (await response.json())["Siri"]["ServiceDelivery"][
-                            "StopMonitoringDelivery"
-                        ][0]["ErrorCondition"]["ErrorInformation"]["ErrorText"]
-                        if (
-                            err == "Le couple MonitoringRef/LineRef n'existe pas"
-                            or err
-                            == "La requête contient des identifiants qui sont inconnus"
+                        error_data = await response.json()
+                        err = (
+                            error_data.get("Siri", {})
+                            .get("ServiceDelivery", {})
+                            .get("StopMonitoringDelivery", [{}])[0]
+                            .get("ErrorCondition", {})
+                            .get("ErrorInformation", {})
+                            .get("ErrorText")
+                        )
+                        if err in (
+                            "Le couple MonitoringRef/LineRef n'existe pas",
+                            "La requête contient des identifiants qui sont inconnus",
                         ):
                             raise UnknownIdentifierException()
-                    except KeyError:
-                        pass
-                    _LOGGER.warn(
-                        "Error while fetching information from %s - %s",
+                    except (ValueError, UnknownIdentifierException):
+                        if isinstance(sys.exc_info()[1], UnknownIdentifierException):
+                            raise
+                    except Exception as e:
+                        _LOGGER.warning(
+                            "Error parsing error response from %s (status=%s): %s",
+                            url,
+                            response.status,
+                            str(e),
+                        )
+                    _LOGGER.warning(
+                        "Error while fetching information from %s - Status: %s",
                         url,
-                        response._body,
+                        response.status,
                     )
-                resp = (await response.json())["Siri"]["ServiceDelivery"]
-                if "GeneralMessageDelivery" in resp:
-                    resp = resp["GeneralMessageDelivery"][0]
-                elif "StopMonitoringDelivery" in resp:
-                    resp = resp["StopMonitoringDelivery"][0]
-
-                if resp["Status"] == "false":
-                    _LOGGER.warn(
-                        "Error while fetching information from %s - %s",
+                    return None
+                
+                try:
+                    resp = await response.json()
+                except ValueError as e:
+                    _LOGGER.warning(
+                        "Error decoding JSON response from %s: %s",
                         url,
-                        response._body,
+                        str(e),
+                    )
+                    return None
+                
+                service_delivery = resp.get("Siri", {}).get("ServiceDelivery")
+                if not service_delivery:
+                    _LOGGER.warning(
+                        "Invalid response structure from %s",
+                        url,
+                    )
+                    return None
+                
+                if "GeneralMessageDelivery" in service_delivery:
+                    delivery = service_delivery.get("GeneralMessageDelivery", [])
+                    resp = delivery[0] if delivery else None
+                elif "StopMonitoringDelivery" in service_delivery:
+                    delivery = service_delivery.get("StopMonitoringDelivery", [])
+                    resp = delivery[0] if delivery else None
+                else:
+                    _LOGGER.warning(
+                        "Unknown delivery type in response from %s",
+                        url,
+                    )
+                    return None
+
+                if not resp or resp.get("Status") == "false":
+                    _LOGGER.warning(
+                        "Error while fetching information from %s - Status: %s",
+                        url,
+                        resp.get("Status") if resp else "No response",
                     )
                     return None
 
@@ -87,6 +128,7 @@ class IDFMApi:
                 url,
                 exception,
             )
+            return None
 
     async def __navitia_request(self, url):
         """
@@ -109,14 +151,22 @@ class IDFMApi:
                     },
                 )
                 if response.status != 200:
-                    _LOGGER.warn(
-                        "Error while fetching information from %s - %s",
+                    _LOGGER.warning(
+                        "Error while fetching information from %s - Status: %s",
                         url,
-                        response._body,
+                        response.status,
                     )
                     return None
 
-                return await response.json()
+                try:
+                    return await response.json()
+                except ValueError as e:
+                    _LOGGER.warning(
+                        "Error decoding JSON response from %s: %s",
+                        url,
+                        str(e),
+                    )
+                    return None
 
         except asyncio.TimeoutError as exception:
             _LOGGER.error(
@@ -176,14 +226,23 @@ class IDFMApi:
             response = await self.__request(request)
 
         ret = []
-        for i in response["MonitoredStopVisit"]:
-            d = TrafficData.from_json(i)
-            if (
-                d
-                and (direction_name is None or d.direction == direction_name)
-                and (destination_name is None or d.destination_name == destination_name)
-            ):
-                ret.append(d)
+        if response is not None:
+            monitored_visits = response.get("MonitoredStopVisit", [])
+            if not isinstance(monitored_visits, list):
+                _LOGGER.warning(
+                    "Invalid MonitoredStopVisit format in response"
+                )
+                return ret
+            
+            for i in monitored_visits:
+                if i is not None:
+                    d = TrafficData.from_json(i)
+                    if (
+                        d
+                        and (direction_name is None or d.direction == direction_name)
+                        and (destination_name is None or d.destination_name == destination_name)
+                    ):
+                        ret.append(d)
         return sorted(ret)
 
     async def get_destinations(
@@ -203,10 +262,12 @@ class IDFMApi:
             A list of string representing the stations names
         """
         ret = set()
-        for i in await self.get_traffic(
+        traffic = await self.get_traffic(
             stop_id, direction_name=direction_name, line_id=line_id
-        ):
-            ret.add(i.destination_name)
+        )
+        if traffic:
+            for i in traffic:
+                ret.add(i.destination_name)
         return list(ret)
 
     async def get_directions(
@@ -222,8 +283,10 @@ class IDFMApi:
             A list of string representing the stations names
         """
         ret = set()
-        for i in await self.get_traffic(stop_id, line_id=line_id):
-            ret.add(i.direction)
+        traffic = await self.get_traffic(stop_id, line_id=line_id)
+        if traffic:
+            for i in traffic:
+                ret.add(i.direction)
         return list(ret)
 
     async def get_infos(self, line_id: str) -> List[InfoData]:
@@ -241,9 +304,17 @@ class IDFMApi:
         data = await self.__request(
             f"https://prim.iledefrance-mobilites.fr/marketplace/general-message?LineRef=STIF:Line::{line_id}:"
         )
-        if data:
-            for i in data["InfoMessage"]:
-                ret.append(InfoData.from_json(i))
+        if data is not None:
+            info_messages = data.get("InfoMessage", [])
+            if not isinstance(info_messages, list):
+                _LOGGER.warning(
+                    "Invalid InfoMessage format in response"
+                )
+                return ret
+            
+            for i in info_messages:
+                if i is not None:
+                    ret.append(InfoData.from_json(i))
         return ret
 
     async def get_line_reports(
@@ -262,12 +333,19 @@ class IDFMApi:
         data = await self.__navitia_request(
             f"https://prim.iledefrance-mobilites.fr/marketplace/v2/navitia/lines%2Fline%3AIDFM%3A{line_id}/line_reports"
         )
-        if data:
-            for i in data["disruptions"]:
-                if (
+        if data is not None:
+            disruptions = data.get("disruptions", [])
+            if not isinstance(disruptions, list):
+                _LOGGER.warning(
+                    "Invalid disruptions format in response"
+                )
+                return ret
+            
+            for i in disruptions:
+                if i is not None and (
                     not exclude_elevator
                     or "tags" not in i
-                    or "Ascenseur" not in i["tags"]
+                    or "Ascenseur" not in i.get("tags", [])
                 ):
                     ret.append(ReportData.from_json(i))
         return ret
@@ -285,9 +363,23 @@ class IDFMApi:
         """
         ret = []
         data = await Dataset.get_lines(self._session)
+        
+        if transport is None:
+            _LOGGER.warning("transport type is required for get_lines")
+            return ret
+        
         if transport.value in data:
-            for name, id in data[transport.value].items():
-                ret.append(LineData(name=name, id=id, type=transport))
+            transport_data = data[transport.value]
+            if not isinstance(transport_data, dict):
+                _LOGGER.warning(
+                    "Invalid transport data format for %s",
+                    transport.value,
+                )
+                return ret
+            
+            for name, id in transport_data.items():
+                if name is not None and id is not None:
+                    ret.append(LineData(name=name, id=id, type=transport))
         return ret
 
 
