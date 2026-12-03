@@ -228,21 +228,16 @@ class TrafficData:
         except (KeyError, IndexError):
             note = ""
 
-        sch = None
-        if "ExpectedArrivalTime" in data["MonitoredVehicleJourney"]["MonitoredCall"]:
-            sch = _parse_siri_datetime(
-                data["MonitoredVehicleJourney"]["MonitoredCall"]["ExpectedArrivalTime"]
-            )
-        elif (
-            "ExpectedDepartureTime" in data["MonitoredVehicleJourney"]["MonitoredCall"]
-        ):
-            sch = _parse_siri_datetime(
-                data["MonitoredVehicleJourney"]["MonitoredCall"][
-                    "ExpectedDepartureTime"
-                ]
-            )
-        else:
+        # Since December 2026 PRIM may send one of these times as an empty
+        # string: treat it as missing and use the other one, or skip the visit,
+        # rather than failing the whole stop.
+        call = data["MonitoredVehicleJourney"]["MonitoredCall"]
+        expected_time = call.get("ExpectedArrivalTime") or call.get(
+            "ExpectedDepartureTime"
+        )
+        if not expected_time:
             return None
+        sch = _parse_siri_datetime(expected_time)
 
         try:
             atstop = data["MonitoredVehicleJourney"]["MonitoredCall"]["VehicleAtStop"]
