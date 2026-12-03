@@ -6,6 +6,38 @@ from zoneinfo import ZoneInfo
 
 from idfm_api.utils import strip_html
 
+SIRI_DATETIME_FORMAT = "%Y-%m-%dT%H:%M:%S.%fZ"
+
+
+def _parse_siri_datetime(value) -> datetime:
+    """Parse a SIRI datetime as UTC.
+
+    Historically PRIM always sent UTC timestamps suffixed with ``Z``
+    (``2026-12-02T21:29:57.000Z``). Since December 2026 the stop-monitoring
+    feed also returns ISO-8601 datetimes with a UTC offset
+    (``2026-12-02T22:29:57.000+01:00``), which makes the hardcoded
+    ``%Y-%m-%dT%H:%M:%S.%fZ`` format raise a ValueError and kills the
+    whole update. Both forms are accepted here and normalised to UTC so
+    callers keep getting a timezone-aware datetime in UTC.
+    """
+    if not value:
+        raise ValueError("missing SIRI datetime value")
+
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        # Fall back to the historical format for exotic inputs.
+        parsed = datetime.strptime(text, SIRI_DATETIME_FORMAT)
+
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+
+    return parsed.astimezone(timezone.utc)
+
 
 @unique
 class TransportType(str, Enum):
@@ -106,12 +138,8 @@ class InfoData:
             name=name,
             id=data.get("id"),
             message=message,
-            start_time=datetime.strptime(
-                data.get("RecordedAtTime"), "%Y-%m-%dT%H:%M:%S.%fZ"
-            ).replace(tzinfo=timezone.utc),
-            end_time=datetime.strptime(
-                data.get("ValidUntilTime"), "%Y-%m-%dT%H:%M:%S.%fZ"
-            ).replace(tzinfo=timezone.utc),
+            start_time=_parse_siri_datetime(data.get("RecordedAtTime")),
+            end_time=_parse_siri_datetime(data.get("ValidUntilTime")),
             type=data["InfoChannelRef"]["value"],
             severity=data.get("InfoMessageVersion"),
         )
@@ -200,23 +228,16 @@ class TrafficData:
         except (KeyError, IndexError):
             note = ""
 
-        sch = None
-        if "ExpectedArrivalTime" in data["MonitoredVehicleJourney"]["MonitoredCall"]:
-            sch = datetime.strptime(
-                data["MonitoredVehicleJourney"]["MonitoredCall"]["ExpectedArrivalTime"],
-                "%Y-%m-%dT%H:%M:%S.%fZ",
-            ).replace(tzinfo=timezone.utc)
-        elif (
-            "ExpectedDepartureTime" in data["MonitoredVehicleJourney"]["MonitoredCall"]
-        ):
-            sch = datetime.strptime(
-                data["MonitoredVehicleJourney"]["MonitoredCall"][
-                    "ExpectedDepartureTime"
-                ],
-                "%Y-%m-%dT%H:%M:%S.%fZ",
-            ).replace(tzinfo=timezone.utc)
-        else:
+        # Since December 2026 PRIM may send one of these times as an empty
+        # string: treat it as missing and use the other one, or skip the visit,
+        # rather than failing the whole stop.
+        call = data["MonitoredVehicleJourney"]["MonitoredCall"]
+        expected_time = call.get("ExpectedArrivalTime") or call.get(
+            "ExpectedDepartureTime"
+        )
+        if not expected_time:
             return None
+        sch = _parse_siri_datetime(expected_time)
 
         try:
             atstop = data["MonitoredVehicleJourney"]["MonitoredCall"]["VehicleAtStop"]
